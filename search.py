@@ -1,10 +1,3 @@
-"""
-Step 3b: ask a question -> find the best matching parts of the video
-
-Usage:
-    python search.py
-    (type a question in English, press Enter; empty line to quit)
-"""
 import sys
 
 DB_DIR = "output/chroma_db"
@@ -14,6 +7,7 @@ TOP_K = 3  # how many results to show
 
 import chromadb
 from sentence_transformers import SentenceTransformer
+from retrieval import retrieve
 
 try:
     collection = chromadb.PersistentClient(path=DB_DIR).get_collection(COLLECTION)
@@ -34,15 +28,11 @@ while True:
     if not question:
         break
 
-    vector = model.encode([question], normalize_embeddings=True)[0].tolist()
-    result = collection.query(query_embeddings=[vector], n_results=TOP_K)
-
-    for rank in range(len(result["ids"][0])):
-        meta = result["metadatas"][0][rank]
-        distance = result["distances"][0][rank]  # smaller = closer in meaning
-        text = result["documents"][0][rank]
-        print(f"\n#{rank + 1}  {mmss(meta['start'])} -> {mmss(meta['end'])}"
-              f"   (distance {distance:.3f})")
+    parts = retrieve(collection, model, question, top_k=TOP_K, max_distance=None)
+    for rank, p in enumerate(parts, start=1):
+        meta = p["meta"]
+        print(f"\n#{rank}  {mmss(meta['start'])} -> {mmss(meta['end'])}"
+              f"   (distance {p['distance']:.3f}, {p['method']})")
         print(f"   slide : {meta['slide_text'][:80] or '(none)'}")
         print(f"   image : {meta['image']}")
-        print(f"   text  : {text[:200]}...")
+        print(f"   text  : {p['text'][:200]}...")
