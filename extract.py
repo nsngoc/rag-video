@@ -1,47 +1,29 @@
-"""
-Step 1: video -> speech text (Whisper) + on-screen text (PaddleOCR)
-
-Usage:
-    python extract.py video.mp4                  # run everything
-    python extract.py video.mp4 --skip-whisper   # new screenshots + OCR, keep the old whisper.json
-                                                 # (use this after changing INTERVAL)
-    python extract.py video.mp4 --ocr-only       # re-run only OCR on the existing screenshots
-
-Results are saved in the "output" folder:
-    audio.wav       : audio extracted from the video
-    frames/         : screenshots (one every INTERVAL seconds)
-    meta.json       : remembers INTERVAL for the next steps
-    whisper.json    : speech converted to text (with timestamps)
-    ocr.json        : cleaned on-screen text (with timestamps)
-"""
 import os
 import sys
 import json
 import shutil
-import difflib
 import argparse
 import subprocess
 from pathlib import Path
 
-# Skip PaddleOCR's connectivity check on every run (faster startup)
-os.environ["PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK"] = "True"
+# BASE = the folder where the code lives (venv_ocr, orc_worker.py and the default
+# settings.json are there). The DATA (output/, settings.json copy) lives in the
+# folder you run the script from, so every video can have its own folder.
+BASE = Path(__file__).resolve().parent
+SETTINGS_FILE = Path("settings.json")
+OCR_PYTHON = BASE / "venv_ocr" / "Scripts" / "python.exe"  # Python of the OCR environment
+OCR_WORKER = BASE / "orc_worker.py"
 
-# ------------------------------------------------------------------
-# Settings you can edit
-# ------------------------------------------------------------------
-INTERVAL = 1          # take one screenshot every 1 second
-MIN_CONFIDENCE = 0.7  # ignore text the OCR is not sure about (0 to 1)
-MIN_LINE_CHARS = 4    # ignore very short lines such as "SMS", "@", "4"
-FOOTER_Y = 0.94       # ignore text whose center is lower than 94% of the image
-                      # height (logo / copyright line)
-HEADER_Y = 0.0        # ignore text above this fraction (0 = keep everything)
-BAD_WORDS = ["simplilearn", "rights reserved", "©"]  # drop lines containing these
+if not SETTINGS_FILE.exists():
+    if not (BASE / "settings.json").exists():
+        sys.exit(f"settings.json not found in {BASE}.")
+    shutil.copy(BASE / "settings.json", SETTINGS_FILE)  # per-video copy you can edit
+    print("Copied settings.json into this folder (edit it to tune this video only).")
+with open(SETTINGS_FILE, encoding="utf-8") as f:
+    SETTINGS = json.load(f)
 
-# With 1 screenshot per second most neighbouring screenshots are identical.
-# Skipping OCR on them saves a lot of time.
-SKIP_SIMILAR = True
-SIMILAR_THRESHOLD = 1.0  # average pixel difference (0-255); lower = stricter
-# ------------------------------------------------------------------
+INTERVAL = SETTINGS["interval"]  # seconds between screenshots
+WHISPER_MODEL = SETTINGS.get("whisper_model", "small.en")
 
 parser = argparse.ArgumentParser()
 parser.add_argument("video", nargs="?", default="video.mp4")
@@ -81,8 +63,7 @@ if args.ocr_only:
     if not META.exists():
         sys.exit("output/meta.json not found, so the screenshot interval is unknown. "
                  "Run: python extract.py video.mp4 --skip-whisper")
-    INTERVAL = json.load(open(META))["interval"]  # use the interval of the saved screenshots
-    print(f"Using the saved screenshots (one every {INTERVAL} second(s))")
+    print("Using the saved screenshots (interval in output/meta.json)")
 else:
     if not Path(args.video).exists():
         sys.exit(f"Video file not found: {args.video}")
@@ -91,37 +72,50 @@ else:
     FRAMES.mkdir()
 
 # ------------------------------------------------------------------
-# 2. Extract audio and screenshots with FFmpeg
+# 2. Extract screenshots and audio with FFmpeg
 # ------------------------------------------------------------------
 if take_frames:
     print(f"[1/4] Extracting screenshots (one every {INTERVAL} second(s))...")
     run(["ffmpeg", "-y", "-loglevel", "error", "-i", args.video,
          "-vf", f"fps=1/{INTERVAL}", str(FRAMES / "frame_%04d.jpg")])
-    save_json({"interval": INTERVAL}, META)
+    save_json({"interval": INTERVAL}, META)  # orc_worker.py and build_chunks.py read this
 if run_whisper:
     print("      Extracting audio...")
     run(["ffmpeg", "-y", "-loglevel", "error", "-i", args.video,
          "-vn", "-ac", "1", "-ar", "16000", str(AUDIO)])
 
 # ------------------------------------------------------------------
-# 3. Whisper: speech -> text
+# 3. Whisper: speech -> text (GPU if available, otherwise CPU)
 # ------------------------------------------------------------------
 if run_whisper:
-    print("[2/4] Whisper is listening (CPU only, this may take a few minutes)...")
     from faster_whisper import WhisperModel
 
-    model = WhisperModel("small.en", device="cpu", compute_type="int8")
-    segments, info = model.transcribe(str(AUDIO), language="en", vad_filter=True)
+    def load_model(use_gpu):
+        if use_gpu:
+            import torch  # import first: it loads the CUDA libraries on Windows
+            return WhisperModel(WHISPER_MODEL, device="cuda", compute_type="float16")
+        return WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
 
-    whisper_result = []
-    for seg in segments:
-        item = {
-            "start": round(seg.start, 1),
-            "end": round(seg.end, 1),
-            "text": seg.text.strip(),
-        }
-        whisper_result.append(item)
-        print(f"   {item['start']:7.1f} -> {item['end']:7.1f} | {item['text']}")
+    def transcribe(model):
+        segments, _info = model.transcribe(str(AUDIO), language="en", vad_filter=True)
+        result = []
+        for seg in segments:  # the work happens while we loop over the segments
+            item = {"start": round(seg.start, 1), "end": round(seg.end, 1),
+                    "text": seg.text.strip()}
+            result.append(item)
+            print(f"   {item['start']:7.1f} -> {item['end']:7.1f} | {item['text']}")
+        return result
+
+    try:
+        model = load_model(SETTINGS["use_gpu"])
+        print(f"[2/4] Whisper ({WHISPER_MODEL}) is listening on "
+              f"{'GPU' if SETTINGS['use_gpu'] else 'CPU'}...")
+        whisper_result = transcribe(model)
+    except Exception as e:
+        if not SETTINGS["use_gpu"]:
+            raise
+        print(f"   GPU failed ({e}). Falling back to CPU (slower)...")
+        whisper_result = transcribe(load_model(False))
 
     save_json(whisper_result, OUT / "whisper.json")
     print(f"   Done: {len(whisper_result)} sentences. Saved to output/whisper.json")
@@ -129,110 +123,21 @@ else:
     print("[2/4] Skipped Whisper (keeping the existing output/whisper.json)")
 
 # ------------------------------------------------------------------
-# 4. PaddleOCR: on-screen text -> text
+# 4. OCR: run orc_worker.py in the OCR environment (separate process)
 # ------------------------------------------------------------------
-print("[3/4] PaddleOCR is reading text from the screenshots...")
-from PIL import Image, ImageChops, ImageStat
-from paddleocr import PaddleOCR
+print("[3/4] OCR worker is reading text from the screenshots...")
+if not OCR_PYTHON.exists():
+    sys.exit(f"OCR environment not found: {OCR_PYTHON}\n"
+             "Create it first (python -m venv venv_ocr, then install paddlepaddle-gpu and paddleocr).")
+if not OCR_WORKER.exists():
+    sys.exit(f"{OCR_WORKER} not found in the project folder.")
 
-ocr = PaddleOCR(
-    lang="en",
-    use_doc_orientation_classify=False,
-    use_doc_unwarping=False,
-    use_textline_orientation=False,
-    enable_mkldnn=False,  # disabled to avoid errors on some Windows machines
-)
-
-
-def center_y(res, i):
-    """Vertical center (in pixels) of the i-th text box, or None if unknown."""
-    try:
-        box = res["rec_boxes"][i]  # [x_min, y_min, x_max, y_max]
-        return (float(box[1]) + float(box[3])) / 2
-    except Exception:
-        pass
-    try:
-        poly = res["rec_polys"][i]  # 4 corner points
-        return sum(float(p[1]) for p in poly) / len(poly)
-    except Exception:
-        return None
-
-
-def read_text(image_path):
-    """Read one image and return its cleaned text."""
-    height = Image.open(image_path).size[1]
-    lines = []
-    for res in ocr.predict(str(image_path)):
-        for i, (text, score) in enumerate(zip(res["rec_texts"], res["rec_scores"])):
-            text = text.strip()
-            if score < MIN_CONFIDENCE or len(text) < MIN_LINE_CHARS:
-                continue  # unsure or too short
-            if any(w in text.lower() for w in BAD_WORDS):
-                continue  # logo / copyright text
-            y = center_y(res, i)
-            if y is not None:
-                ratio = y / height
-                if ratio > FOOTER_Y or ratio < HEADER_Y:
-                    continue  # text inside the logo area
-            lines.append(text)
-    return " ".join(lines)
-
-
-def thumbnail(path):
-    """Tiny grayscale copy of an image, used to detect that nothing changed."""
-    return Image.open(path).convert("L").resize((64, 36))
-
-
-def difference(a, b):
-    """Average pixel difference between two thumbnails (0 = identical)."""
-    return ImageStat.Stat(ImageChops.difference(a, b)).mean[0]
-
-
-def same_slide(a, b):
-    """True if two texts come from the same slide."""
-    if a in b or b in a:  # text appearing step by step on one slide
-        return True
-    return difflib.SequenceMatcher(None, a, b).ratio() >= 0.85
-
-
-ocr_result = []
-frame_files = sorted(FRAMES.glob("frame_*.jpg"))
-last_thumb = None  # thumbnail of the last screenshot that was really read
-last_text = ""
-ocr_runs = 0
-
-for i, path in enumerate(frame_files):
-    t = i * INTERVAL
-    thumb = thumbnail(path)
-
-    if SKIP_SIMILAR and last_thumb is not None and difference(thumb, last_thumb) < SIMILAR_THRESHOLD:
-        text = last_text  # nothing changed: reuse the previous result
-    else:
-        text = read_text(path)
-        last_thumb, last_text = thumb, text
-        ocr_runs += 1
-        print(f"   second {t:5d}: {text[:70]}")
-
-    if len(text) < 3:  # no text in this screenshot (e.g. picture-only slide)
-        continue
-
-    # Same slide as the previous screenshot: extend its end time instead of
-    # adding a new block (keep the longer text if more text appeared)
-    if ocr_result and same_slide(ocr_result[-1]["text"], text):
-        ocr_result[-1]["end"] = float(t + INTERVAL)
-        if len(text) > len(ocr_result[-1]["text"]):
-            ocr_result[-1]["text"] = text
-    else:
-        ocr_result.append({
-            "start": float(t),
-            "end": float(t + INTERVAL),
-            "text": text,
-        })
-
-save_json(ocr_result, OUT / "ocr.json")
-print(f"   OCR was run on {ocr_runs} of {len(frame_files)} screenshots "
-      f"(the rest were unchanged).")
-print(f"   Done: {len(ocr_result)} text blocks. Saved to output/ocr.json")
+env = dict(os.environ, PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK="True")
+run_result = subprocess.run([str(OCR_PYTHON), str(OCR_WORKER)], env=env)
+if run_result.returncode != 0:
+    sys.exit(f"OCR worker failed (exit code {run_result.returncode}). See the messages above.")
+if not (OUT / "ocr.json").exists():
+    sys.exit("OCR worker finished but output/ocr.json was not created.")
 
 # ------------------------------------------------------------------
 # 5. Summary
