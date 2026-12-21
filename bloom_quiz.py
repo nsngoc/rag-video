@@ -1,4 +1,5 @@
 import argparse
+import collections
 import json
 import math
 import random
@@ -36,7 +37,14 @@ analyze (compare/relate ideas), evaluate (judge/justify, quiz questions), create
 Most lecture parts are remember or understand; do not inflate the level.
 "Speech" is automatic speech recognition and "Slide" is OCR: both can contain errors.
 If the speech looks like repeated garbage, rely on the slide text and say so in the reason.
-Return JSON: {"items": [{"id": "<chunk id>", "level": "<one level>", "confidence": 0.0-1.0,
+Also give each part a TOPIC: a short noun phrase (2 to 5 words) naming what the part is about, in English.
+Use the same exact topic text for neighbouring parts about the same subject. Use about one topic per
+1 to 2 minutes of video (at least 3 topics), and split different technologies or ideas into their own topics
+(a topic is a subject such as "MapReduce", "HDFS" or "Hurricane Sandy case", not a Bloom level).
+"skip" is true ONLY when the whole part is an intro, outro, ad or subscribe request, and then the topic is
+"Intro/Outro". A part that contains lecture content or an in-video quiz question is never skipped, even if
+it ends with an outro; give it the topic of that content (for example "HDFS quiz").
+Return JSON: {"items": [{"id": "<chunk id>", "level": "<one level>", "topic": "<topic>", "confidence": 0.0-1.0,
 "reason": "<one short sentence>", "skip": <true for intros, outros, ads, subscribe requests>}]}"""
 
 CLASSIFY_SCHEMA = {
@@ -44,9 +52,9 @@ CLASSIFY_SCHEMA = {
     "properties": {"items": {"type": "ARRAY", "items": {
         "type": "OBJECT",
         "properties": {"id": {"type": "STRING"}, "level": {"type": "STRING"},
-                       "confidence": {"type": "NUMBER"}, "reason": {"type": "STRING"},
+                       "topic": {"type": "STRING"}, "confidence": {"type": "NUMBER"}, "reason": {"type": "STRING"},
                        "skip": {"type": "BOOLEAN"}},
-        "required": ["id", "level", "confidence", "reason", "skip"]}}},
+        "required": ["id", "level", "topic", "confidence", "reason", "skip"]}}},
     "required": ["items"],
 }
 
@@ -123,57 +131,86 @@ def chunk_text(c):
 
 
 def classify(llm, chunks, batch=15):
-    """Return {chunk id: {level, confidence, reason, skip}}."""
+    """Return {chunk id: {level, topic, confidence, reason, skip}}."""
     out = {}
+    known = []                                             # topics seen so far (kept consistent across batches)
     for i in range(0, len(chunks), batch):
         part = chunks[i:i + batch]
         user = "\n\n".join(f"[id: {c['id']} | {mmss(c['start'])}-{mmss(c['end'])}]\n{chunk_text(c)}"
                            for c in part)
+        if known:
+            user = ("Topics already used in earlier parts of this video (reuse one exactly if it fits): "
+                    + "; ".join(known) + "\n\n" + user)
         reply = llm.json(CLASSIFY_SYSTEM, user, CLASSIFY_SCHEMA)
         for it in reply.get("items", []):
             level = str(it.get("level", "")).lower().strip()
             if level not in LEVELS:
                 level = "understand"                       # safe default for a bad label
-            out[it.get("id")] = {"level": level,
+            topic = str(it.get("topic", "")).strip() or "General"
+            if topic not in known:
+                known.append(topic)
+            out[it.get("id")] = {"level": level, "topic": topic,
                                  "confidence": float(it.get("confidence", 0.5)),
                                  "reason": it.get("reason", ""),
                                  "skip": bool(it.get("skip", False))}
     for c in chunks:                                       # anything the model forgot
-        out.setdefault(c["id"], {"level": "understand", "confidence": 0.0,
+        out.setdefault(c["id"], {"level": "understand", "topic": "General", "confidence": 0.0,
                                  "reason": "not labelled by the model", "skip": False})
     return out
 
 
-def pick_chunks(chunks, labels, level, max_parts=3):
-    """Chunks of this level. If there are none, take the closest levels but spread the picks over the
-    whole video (and shift them per level) so different levels do not all reuse the first chunks."""
+def topic_ranges(chunks, labels):
+    """Group neighbouring chunks with the same topic: [{topic, start, end, chunks}] (outros excluded)."""
+    rows = []
+    for c in chunks:
+        lb = labels[c["id"]]
+        if lb["skip"]:
+            continue
+        if rows and rows[-1]["topic"] == lb["topic"]:
+            rows[-1]["end"] = c["end"]
+            rows[-1]["chunks"].append(c["id"])
+        else:
+            rows.append({"topic": lb["topic"], "start": c["start"], "end": c["end"], "chunks": [c["id"]]})
+    return rows
+
+
+def pick_chunks(chunks, labels, level, max_parts=3, topic_use=None, chunk_use=None):
+    """Chunks to write questions from.
+    - Chunks of the wanted level if the video has any, else the closest levels (flagged as extension).
+    - Picked in turns from different topics, topics used least so far first, so the questions do not
+      all come from one topic. topic_use / chunk_use count what earlier levels already used."""
+    topic_use = topic_use if topic_use is not None else collections.Counter()
+    chunk_use = chunk_use if chunk_use is not None else collections.Counter()
     usable = [c for c in chunks if not labels[c["id"]]["skip"]]
     exact = [c for c in usable if labels[c["id"]]["level"] == level]
-    if exact:
-        return exact[:max_parts + 1], False
     idx = LEVELS.index(level)
-    groups = {}
-    for c in usable:                                       # group by distance from the wanted level
-        groups.setdefault(abs(LEVELS.index(labels[c["id"]]["level"]) - idx), []).append(c)
+    if exact:
+        pool, extension, limit = exact, False, max_parts + 1
+    else:                                                  # nearest levels first, then time order
+        pool = sorted(usable, key=lambda c: (abs(LEVELS.index(labels[c["id"]]["level"]) - idx), c["start"]))
+        extension, limit = True, max_parts
+    by_topic = {}
+    for pos, c in enumerate(pool):
+        by_topic.setdefault(labels[c["id"]]["topic"], []).append((chunk_use[c["id"]], pos, c))
+    for t in by_topic:
+        by_topic[t].sort(key=lambda x: (x[0], x[1]))       # least used chunk of the topic first
+    order = sorted(by_topic, key=lambda t: (topic_use[t], by_topic[t][0][1]))
     picked = []
-    for d in sorted(groups):
-        g = groups[d]                                      # already in time order
-        step = max(1, len(g) // max_parts)
-        while math.gcd(step, len(g)) != 1 and step < len(g):
-            step += 1                                      # a step that does not repeat the same spots
-        for k in range(min(max_parts, len(g))):
-            c = g[(idx * 2 + k * step) % len(g)]           # start spot shifts with the level
-            if c not in picked and len(picked) < max_parts:
-                picked.append(c)
-        if len(picked) >= max_parts:
-            break
+    while len(picked) < limit and any(by_topic.values()):
+        for t in order:
+            if by_topic[t] and len(picked) < limit:
+                picked.append(by_topic[t].pop(0)[2])
     picked.sort(key=lambda c: c["start"])
-    return picked, True
+    return picked, extension
 
 
-def make_questions(llm, chunks, labels, level, n, lang, verify=True):
-    parts, extension = pick_chunks(chunks, labels, level)
-    context = "\n\n".join(f"[Part {k} | {mmss(c['start'])}-{mmss(c['end'])}]\n{chunk_text(c)}"
+def make_questions(llm, chunks, labels, level, n, lang, verify=True, topic_use=None, chunk_use=None):
+    parts, extension = pick_chunks(chunks, labels, level, topic_use=topic_use, chunk_use=chunk_use)
+    if topic_use is not None and chunk_use is not None:    # remember what this level used
+        for c in parts:
+            topic_use[labels[c['id']]['topic']] += 1
+            chunk_use[c['id']] += 1
+    context = "\n\n".join(f"[Part {k} | {mmss(c['start'])}-{mmss(c['end'])} | topic: {labels[c['id']]['topic']}]\n{chunk_text(c)}"
                           for k, c in enumerate(parts, 1))
     lang_rule = ("Write everything in Traditional Chinese (Taiwan)." if lang == "zh"
                  else "Write everything in English.")
@@ -181,6 +218,7 @@ def make_questions(llm, chunks, labels, level, n, lang, verify=True):
              "that still need this level of thinking. Do not write 'according to the video' in the question.") if extension else ""
     user = (f"Video parts:\n\n{context}\n\nBloom level: {level} ({LEVEL_ZH[level]}).\n"
             f"Question style: {LEVEL_RULE[level]}\nUseful verbs: {LEVEL_VERBS[level]}.{extra}\n"
+            f"If the parts cover different topics, write each question about a different topic.\n"
             f"{lang_rule}\nWrite {n + 1 if verify else n} question(s).")
     reply = llm.json(QUIZ_SYSTEM, user, QUIZ_SCHEMA)
     valid = []
@@ -216,6 +254,7 @@ def make_questions(llm, chunks, labels, level, n, lang, verify=True):
         srcs = [parts[k - 1] for k in q.get("used_parts", []) if 1 <= k <= len(parts)]
         questions.append({
             "level": level, "level_zh": LEVEL_ZH[level], "extension": extension,
+            "topic": labels[srcs[0]["id"]]["topic"] if srcs else "",
             "question": q["question"], "options": opts, "answer_index": ai,
             "explanation": q.get("explanation", ""),
             "sources": [{"video": c.get("video"), "start": c["start"], "end": c["end"],
@@ -230,7 +269,8 @@ def to_markdown(questions):
     for q in questions:
         num += 1
         tag = " (extension: not directly in the video)" if q["extension"] else ""
-        lines.append(f"## Q{num} [{q['level']} / {q['level_zh']}]{tag}")
+        topic = f" | {q['topic']}" if q.get("topic") else ""
+        lines.append(f"## Q{num} [{q['level']} / {q['level_zh']}{topic}]{tag}")
         lines.append(q["question"])
         lines.append("")
         for i, o in enumerate(q["options"]):
@@ -268,19 +308,28 @@ def main():
     labels = None
     if args.reuse_levels and levels_file.exists():
         saved = json.loads(levels_file.read_text(encoding="utf-8"))
-        if all(c["id"] in saved for c in chunks):
+        if all(c["id"] in saved and "topic" in saved[c["id"]] for c in chunks):
             labels = saved
             print("Reusing bloom_levels.json (no Gemini call for step 1)")
+        else:
+            print("bloom_levels.json is from an older version (no topics): labelling again")
     if labels is None:
         labels = classify(llm, chunks, batch=15)
         levels_file.write_text(
             json.dumps({c["id"]: {**labels[c["id"]], "start": c["start"], "end": c["end"]}
                         for c in chunks}, ensure_ascii=False, indent=2), encoding="utf-8")
-    print("Bloom level of each chunk:")
+    print("Bloom level and topic of each chunk:")
     for c in chunks:
         lb = labels[c["id"]]
         mark = " (skip)" if lb["skip"] else ""
-        print(f"  {mmss(c['start'])}-{mmss(c['end'])}  {lb['level']:<10} {lb['confidence']:.2f}{mark}  {lb['reason']}")
+        print(f"  {mmss(c['start'])}-{mmss(c['end'])}  {lb['level']:<10} {lb['confidence']:.2f}{mark}  [{lb['topic']}]  {lb['reason']}")
+    rows = topic_ranges(chunks, labels)
+    (out / "topics.json").write_text(json.dumps(
+        [{**r, "time": f"{mmss(r['start'])}-{mmss(r['end'])}"} for r in rows], ensure_ascii=False, indent=2), encoding="utf-8")
+    print("\nTopics of the video:")
+    for r in rows:
+        print(f"  {mmss(r['start'])}-{mmss(r['end'])}  {r['topic']}")
+    print()
     if args.classify_only:
         return
 
@@ -296,9 +345,11 @@ def main():
         quiz_file.write_text(json.dumps(questions, ensure_ascii=False, indent=2), encoding="utf-8")
         (out / "quiz.md").write_text(to_markdown(questions), encoding="utf-8")
 
+    topic_use, chunk_use = collections.Counter(), collections.Counter()
     for lv in levels:
         try:
-            qs = make_questions(llm, chunks, labels, lv, args.n, args.lang, verify=not args.no_verify)
+            qs = make_questions(llm, chunks, labels, lv, args.n, args.lang, verify=not args.no_verify,
+                                topic_use=topic_use, chunk_use=chunk_use)
         except Exception as e:
             msg = str(e)
             if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
