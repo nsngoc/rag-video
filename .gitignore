@@ -1,0 +1,15 @@
+venv/
+ocr_venv/
+__pycache__/
+videos/
+*.mp4
+output/
+results/*/frames/
+results/*/chroma_db/
+results/*/audio.wav
+results_old/
+library/
+gemini_key.txt
+.env
+*.bak
+_to_delete/results/
