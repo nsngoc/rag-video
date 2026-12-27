@@ -18,7 +18,6 @@ work/
 _to_delete/
 
 # Local only: tests, experiments, reports, developer tools
-3_quiz/
 4_evaluation/
 docs/
 1_video/code/check_gpu.py
