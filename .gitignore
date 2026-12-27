@@ -13,3 +13,4 @@ gemini_key.txt
 .env
 *.bak
 _to_delete/results/
+results/

@@ -21,7 +21,7 @@ Return JSON with:
 Rules:
 - Never use outside knowledge to fill in facts that are not in the parts. Never guess.
 - Do not write times or part numbers inside "answer"; the program adds the sources.
-- Write the answer in the same language as the question: English question, English answer; Chinese question, Traditional Chinese (Taiwan) answer. Never switch languages.
+- Write the answer in the same language as the question: English question, English answer; Chinese question, Traditional Chinese (Taiwan) answer. Never switch languages.  If the question contains any Chinese characters, even mixed with English words, answer in Traditional Chinese (Taiwan) and keep English technical terms in English.
 - "Speech" is automatic speech recognition: names and rare terms may be misheard.
   "Slide" text is OCR: it may contain mistakes or simplified characters.
   Prefer the speech text for facts, and quietly correct obvious recognition errors."""
